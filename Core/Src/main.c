@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body - Smart Guitar Tuner (Step 2: KY-040 A4 Scale)
+  * @brief          : Main program body - Smart Guitar Tuner (Step 3: KY-009 RGB LED)
   ******************************************************************************
   * @attention
   *
@@ -54,6 +54,7 @@
 ADC_HandleTypeDef hadc1;
 DMA_HandleTypeDef hdma_adc1;
 
+TIM_HandleTypeDef htim1;
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
 
@@ -96,18 +97,32 @@ static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM3_Init(void);
+static void MX_TIM1_Init(void);
 void StartDefaultTask(void const * argument);
 void StartAudioTask(void const * argument);
 void StartUartTask(void const * argument);
 void StartInputTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
+void Set_RGB_Color(uint8_t r, uint8_t g, uint8_t b);
 float Calculate_Frequency(const uint16_t *samples, uint16_t len, uint16_t *p2p_out);
 int8_t Find_Nearest_String(float freq, float ref_scale);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/**
+  * @brief  Set KY-009 RGB LED color via TIM1 PWM (0..255) and mirror Green IN_TUNE on Nucleo LD2 (PA5)
+  */
+void Set_RGB_Color(uint8_t r, uint8_t g, uint8_t b) {
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, r); // PA8  -> Red
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, g); // PA9  -> Green
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, b); // PA10 -> Blue
+
+    // Mirror pure green IN_TUNE indicator onto on-board LD2 (PA5)
+    HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, (g > 0 && r == 0 && b == 0) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
 
 /**
   * @brief  Estimate fundamental frequency using Normalized Autocorrelation + Parabolic Interpolation.
@@ -277,7 +292,17 @@ int main(void)
   MX_TIM2_Init();
   MX_ADC1_Init();
   MX_TIM3_Init();
+  MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
+  // Start TIM1 CH1-CH3 PWM for KY-009 RGB LED & run 300 ms R -> G -> B startup check
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
+  Set_RGB_Color(255, 0, 0); HAL_Delay(300); // Red check
+  Set_RGB_Color(0, 255, 0); HAL_Delay(300); // Green check (+ LD2 ON)
+  Set_RGB_Color(0, 0, 255); HAL_Delay(300); // Blue check
+  Set_RGB_Color(0, 0, 0);                   // Off before FreeRTOS scheduler starts
+
   // Start TIM3 hardware quadrature encoder for KY-040 (PA6/PA7)
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
 
@@ -434,6 +459,89 @@ static void MX_ADC1_Init(void)
   /* USER CODE BEGIN ADC1_Init 2 */
 
   /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief TIM1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM1_Init(void)
+{
+
+  /* USER CODE BEGIN TIM1_Init 0 */
+
+  /* USER CODE END TIM1_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+  TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
+
+  /* USER CODE BEGIN TIM1_Init 1 */
+
+  /* USER CODE END TIM1_Init 1 */
+  htim1.Instance = TIM1;
+  htim1.Init.Prescaler = 390;
+  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim1.Init.Period = 255;
+  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim1.Init.RepetitionCounter = 0;
+  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
+  sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
+  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
+  sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
+  sBreakDeadTimeConfig.DeadTime = 0;
+  sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
+  sBreakDeadTimeConfig.BreakPolarity = TIM_BREAKPOLARITY_HIGH;
+  sBreakDeadTimeConfig.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
+  if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM1_Init 2 */
+
+  /* USER CODE END TIM1_Init 2 */
+  HAL_TIM_MspPostInit(&htim1);
 
 }
 
@@ -688,11 +796,21 @@ void StartAudioTask(void const * argument)
         measured_cents  = cents;
         target_string   = idx;
         is_signal_valid = 1;
+
+        // Update KY-009 RGB LED (+ LD2 green) based on tuning accuracy
+        if (fabsf(cents) <= IN_TUNE_CENTS) {
+          Set_RGB_Color(0, 255, 0); // Green = In-tune
+        } else if (cents < -IN_TUNE_CENTS) {
+          Set_RGB_Color(0, 0, 255); // Blue = Flat (tune up)
+        } else {
+          Set_RGB_Color(255, 0, 0); // Red = Sharp (tune down)
+        }
       } else {
         is_signal_valid = 0;
         measured_freq   = 0.0f;
         measured_cents  = 0.0f;
         target_string   = -1;
+        Set_RGB_Color(0, 0, 0);     // Off when silent
       }
     }
     osDelay(5);
@@ -710,7 +828,7 @@ void StartAudioTask(void const * argument)
 void StartUartTask(void const * argument)
 {
   /* USER CODE BEGIN StartUartTask */
-  /* Print Step 2 pitch + KY-040 reference telemetry over USART2 DMA at 4 Hz */
+  /* Print Step 3 pitch + KY-040 + RGB status telemetry over USART2 DMA at 4 Hz */
   for(;;)
   {
     if (huart2.gState == HAL_UART_STATE_READY) {
@@ -727,13 +845,17 @@ void StartUartTask(void const * argument)
 
       const char* note_str = (valid && idx >= 0 && idx < NUM_STRINGS) ? STRING_NAMES[idx] : "--";
       const char* zone_str = "SILENT";
+      const char* rgb_str  = "OFF";
       if (valid) {
         if (fabsf(cents) <= IN_TUNE_CENTS) {
           zone_str = "IN_TUNE";
+          rgb_str  = "GREEN";
         } else if (cents < 0.0f) {
           zone_str = "FLAT";
+          rgb_str  = "BLUE";
         } else {
           zone_str = "SHARP";
+          rgb_str  = "RED";
         }
       }
 
@@ -745,7 +867,7 @@ void StartUartTask(void const * argument)
 
       int len = snprintf(uart_tx_buf, sizeof(uart_tx_buf),
                          "KY037_PITCH: P2P=%u,VALID=%u,FREQ=%d.%02d,NEAR=%s,CENTS=%s%d.%d,ZONE=%s\r\n"
-                         "KY040_ENC: CNT=%u,A4=%u,AUTO=%u,MAN=%s\r\n",
+                         "KY040_ENC: CNT=%u,A4=%u,AUTO=%u,MAN=%s,RGB=%s\r\n",
                          (unsigned int)p2p,
                          (unsigned int)valid,
                          freq_x100 / 100, freq_x100 % 100,
@@ -755,7 +877,8 @@ void StartUartTask(void const * argument)
                          (unsigned int)enc_cnt,
                          (unsigned int)a4_hz,
                          (unsigned int)auto_mod,
-                         STRING_NAMES[man_idx]);
+                         STRING_NAMES[man_idx],
+                         rgb_str);
 
       if (len > 0) {
         uint16_t tx_len = (len < (int)sizeof(uart_tx_buf))
