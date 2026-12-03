@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body - Smart Guitar Tuner (Step 0 Clean Baseline)
+  * @brief          : Main program body - Smart Guitar Tuner (Step 1a: KY-037 Raw ADC)
   ******************************************************************************
   * @attention
   *
@@ -22,7 +22,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,7 +32,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define AUDIO_BUF_SIZE   1024   // Circular DMA buffer: 2 halves x 512 samples
+#define HALF_BUF_SIZE    512    // 512 samples @ 8 kHz = 64 ms per block
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -41,14 +42,30 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
+
 TIM_HandleTypeDef htim2;
 
 UART_HandleTypeDef huart2;
 DMA_HandleTypeDef hdma_usart2_tx;
 
 osThreadId defaultTaskHandle;
+osThreadId AudioTaskHandle;
+osThreadId UartTaskHandle;
 /* USER CODE BEGIN PV */
-static char baseline_msg[] = "STM32_BASELINE: READY\r\n";
+// Ping-pong buffer filled continuously by ADC1 (PA0) via DMA2_Stream0
+uint16_t adc_buf[AUDIO_BUF_SIZE];
+volatile uint8_t dma_half_flag = 0; // 1 = first half ready, 2 = second half ready
+
+// Latest raw KY-037 metrics for Tera Term debugging
+volatile uint16_t raw_min = 0;
+volatile uint16_t raw_max = 0;
+volatile uint16_t raw_avg = 0;
+volatile uint16_t raw_p2p = 0;
+volatile uint32_t dma_block_cnt = 0; // Counts 64 ms DMA blocks (verifies TIM2+ADC+DMA)
+
+char uart_tx_buf[128];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -57,7 +74,10 @@ static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_ADC1_Init(void);
 void StartDefaultTask(void const * argument);
+void StartAudioTask(void const * argument);
+void StartUartTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -65,6 +85,24 @@ void StartDefaultTask(void const * argument);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/**
+  * @brief  DMA half-transfer callback: first 512 samples (adc_buf[0..511]) ready
+  */
+void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef* hadc) {
+    if (hadc->Instance == ADC1) {
+        dma_half_flag = 1;
+    }
+}
+
+/**
+  * @brief  DMA transfer-complete callback: second 512 samples (adc_buf[512..1023]) ready
+  */
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc) {
+    if (hadc->Instance == ADC1) {
+        dma_half_flag = 2;
+    }
+}
 
 /* USER CODE END 0 */
 
@@ -100,8 +138,11 @@ int main(void)
   MX_DMA_Init();
   MX_USART2_UART_Init();
   MX_TIM2_Init();
+  MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
-  /* Step 0 clean baseline: peripherals will be enabled and started one sensor at a time */
+  // Start ADC1 circular DMA first, then start TIM2 (8 kHz trigger)
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, AUDIO_BUF_SIZE);
+  HAL_TIM_Base_Start(&htim2);
   /* USER CODE END 2 */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -124,6 +165,14 @@ int main(void)
   /* definition and creation of defaultTask */
   osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 128);
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
+
+  /* definition and creation of AudioTask */
+  osThreadDef(AudioTask, StartAudioTask, osPriorityIdle, 0, 512);
+  AudioTaskHandle = osThreadCreate(osThread(AudioTask), NULL);
+
+  /* definition and creation of UartTask */
+  osThreadDef(UartTask, StartUartTask, osPriorityIdle, 0, 256);
+  UartTaskHandle = osThreadCreate(osThread(UartTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -189,6 +238,58 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ScanConvMode = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DMAContinuousRequests = ENABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_0;
+  sConfig.Rank = 1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
 }
 
 /**
@@ -277,11 +378,15 @@ static void MX_DMA_Init(void)
 
   /* DMA controller clock enable */
   __HAL_RCC_DMA1_CLK_ENABLE();
+  __HAL_RCC_DMA2_CLK_ENABLE();
 
   /* DMA interrupt init */
   /* DMA1_Stream6_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
+  /* DMA2_Stream0_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
 
 }
 
@@ -338,15 +443,92 @@ static void MX_GPIO_Init(void)
 void StartDefaultTask(void const * argument)
 {
   /* USER CODE BEGIN 5 */
-  /* Infinite loop */
+  /* Idle placeholder: UartTask owns USART2 output from Step 1a onward */
   for(;;)
   {
-    if (huart2.gState == HAL_UART_STATE_READY) {
-      HAL_UART_Transmit_DMA(&huart2, (uint8_t*)baseline_msg, (uint16_t)(sizeof(baseline_msg) - 1U));
-    }
     osDelay(1000);
   }
   /* USER CODE END 5 */
+}
+
+/* USER CODE BEGIN Header_StartAudioTask */
+/**
+* @brief Function implementing the AudioTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartAudioTask */
+void StartAudioTask(void const * argument)
+{
+  /* USER CODE BEGIN StartAudioTask */
+  /* Compute raw MIN/MAX/AVG/P2P on each 512-sample (64 ms) DMA half-buffer */
+  for(;;)
+  {
+    uint8_t flag = dma_half_flag;
+    if (flag != 0) {
+      dma_half_flag = 0;
+      uint16_t *buf = (flag == 1) ? &adc_buf[0] : &adc_buf[HALF_BUF_SIZE];
+
+      uint16_t min_val = 4095;
+      uint16_t max_val = 0;
+      uint32_t sum = 0;
+
+      for (uint16_t i = 0; i < HALF_BUF_SIZE; i++) {
+        uint16_t s = buf[i];
+        if (s < min_val) min_val = s;
+        if (s > max_val) max_val = s;
+        sum += s;
+      }
+
+      raw_min = min_val;
+      raw_max = max_val;
+      raw_avg = (uint16_t)(sum / HALF_BUF_SIZE);
+      raw_p2p = (max_val >= min_val) ? (max_val - min_val) : 0;
+      dma_block_cnt++;
+    }
+    osDelay(5);
+  }
+  /* USER CODE END StartAudioTask */
+}
+
+/* USER CODE BEGIN Header_StartUartTask */
+/**
+* @brief Function implementing the UartTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartUartTask */
+void StartUartTask(void const * argument)
+{
+  /* USER CODE BEGIN StartUartTask */
+  /* Print KY-037 raw ADC stats over USART2 DMA at 4 Hz (250 ms) */
+  for(;;)
+  {
+    if (huart2.gState == HAL_UART_STATE_READY) {
+      uint16_t min_v = raw_min;
+      uint16_t max_v = raw_max;
+      uint16_t avg_v = raw_avg;
+      uint16_t p2p_v = raw_p2p;
+      uint32_t cnt   = dma_block_cnt;
+
+      int len = snprintf(uart_tx_buf, sizeof(uart_tx_buf),
+                         "KY037_RAW: MIN=%u,MAX=%u,AVG=%u,P2P=%u,CNT=%lu\r\n",
+                         (unsigned int)min_v,
+                         (unsigned int)max_v,
+                         (unsigned int)avg_v,
+                         (unsigned int)p2p_v,
+                         (unsigned long)cnt);
+
+      if (len > 0) {
+        uint16_t tx_len = (len < (int)sizeof(uart_tx_buf))
+                          ? (uint16_t)len
+                          : (uint16_t)(sizeof(uart_tx_buf) - 1U);
+        HAL_UART_Transmit_DMA(&huart2, (uint8_t*)uart_tx_buf, tx_len);
+      }
+    }
+    osDelay(250);
+  }
+  /* USER CODE END StartUartTask */
 }
 
 /**
