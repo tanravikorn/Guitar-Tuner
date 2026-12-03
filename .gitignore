@@ -1,0 +1,24 @@
+# Markdown documentation & agent notes (keep README.md for course repository)
+*.md
+!README.md
+
+# STM32CubeIDE / Eclipse build outputs & metadata
+Debug/
+Release/
+.metadata/
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.o
+*.d
+*.su
+*.cyclo
+*.srec
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*~
