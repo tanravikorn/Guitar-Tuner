@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body - Smart Guitar Tuner (Step 1b: KY-037 Pitch DSP)
+  * @brief          : Main program body - Smart Guitar Tuner (Step 2: KY-040 A4 Scale)
   ******************************************************************************
   * @attention
   *
@@ -40,6 +40,9 @@
 #define NOISE_THRESHOLD  160     // Calibrated in Step 1a (quiet P2P=48..110, pluck=268..997)
 #define IN_TUNE_CENTS    5.0f    // Valid/In-tune deadband: -5.0 .. +5.0 cents
 #define NUM_STRINGS      6
+#define A4_MIN_HZ        415     // Lowest A4 reference pitch (Baroque)
+#define A4_MAX_HZ        450     // Highest A4 reference pitch
+#define A4_DEFAULT_HZ    440     // Standard ISO 16 concert pitch
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -52,6 +55,7 @@ ADC_HandleTypeDef hadc1;
 DMA_HandleTypeDef hdma_adc1;
 
 TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 
 UART_HandleTypeDef huart2;
 DMA_HandleTypeDef hdma_usart2_tx;
@@ -59,8 +63,9 @@ DMA_HandleTypeDef hdma_usart2_tx;
 osThreadId defaultTaskHandle;
 osThreadId AudioTaskHandle;
 osThreadId UartTaskHandle;
+osThreadId InputTaskHandle;
 /* USER CODE BEGIN PV */
-// Standard Guitar Reference (String 6 -> String 1) for Step 1b auto-detect
+// Standard Guitar Reference at A4 = 440 Hz (String 6 -> String 1)
 const char* STRING_NAMES[NUM_STRINGS]  = {"E2", "A2", "D3", "G3", "B3", "E4"};
 const float STRING_FREQS[NUM_STRINGS]  = {82.41f, 110.00f, 146.83f, 196.00f, 246.94f, 329.63f};
 
@@ -68,14 +73,19 @@ const float STRING_FREQS[NUM_STRINGS]  = {82.41f, 110.00f, 146.83f, 196.00f, 246
 uint16_t adc_buf[AUDIO_BUF_SIZE];
 volatile uint8_t dma_half_flag = 0; // 0 = idle, 1 = first half ready, 2 = second half ready
 
-// Latest pitch detection state updated by AudioTask, printed by UartTask
-volatile uint16_t measured_p2p   = 0;
-volatile float    measured_freq  = 0.0f;
-volatile float    measured_cents = 0.0f;
-volatile int8_t   nearest_string = -1; // 0..5 = E2..E4, -1 = silent/invalid
-volatile uint8_t  is_signal_valid = 0; // 1 = periodic guitar note detected
+// Step 2 reference scale & NETPIE override flags (default: 440 Hz, Auto-detect ON)
+volatile uint16_t a4_ref_hz        = A4_DEFAULT_HZ; // Adjusted by KY-040 (415..450 Hz)
+volatile uint8_t  auto_string_mode = 1;             // 1 = Auto-detect, 0 = Manual string (Phase 2 NETPIE)
+volatile uint8_t  manual_string    = 0;             // 0..5 = E2..E4 when auto_string_mode == 0
 
-char uart_tx_buf[128];
+// Latest pitch detection state updated by AudioTask, printed by UartTask
+volatile uint16_t measured_p2p    = 0;
+volatile float    measured_freq   = 0.0f;
+volatile float    measured_cents  = 0.0f;
+volatile int8_t   target_string   = -1; // 0..5 = E2..E4, -1 = silent/invalid
+volatile uint8_t  is_signal_valid = 0;  // 1 = periodic guitar note detected
+
+char uart_tx_buf[160];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -85,13 +95,15 @@ static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_ADC1_Init(void);
+static void MX_TIM3_Init(void);
 void StartDefaultTask(void const * argument);
 void StartAudioTask(void const * argument);
 void StartUartTask(void const * argument);
+void StartInputTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
 float Calculate_Frequency(const uint16_t *samples, uint16_t len, uint16_t *p2p_out);
-int8_t Find_Nearest_String(float freq);
+int8_t Find_Nearest_String(float freq, float ref_scale);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -195,13 +207,14 @@ float Calculate_Frequency(const uint16_t *samples, uint16_t len, uint16_t *p2p_o
 }
 
 /**
-  * @brief  Find index (0..5) of the guitar string closest to measured freq in cents
+  * @brief  Find index (0..5) of the guitar string closest to measured freq (scaled by a4_ref_hz / 440)
   */
-int8_t Find_Nearest_String(float freq) {
+int8_t Find_Nearest_String(float freq, float ref_scale) {
     int8_t best_idx = 0;
     float min_abs_cents = 1e9f;
     for (int8_t i = 0; i < NUM_STRINGS; i++) {
-        float diff = fabsf(1200.0f * log2f(freq / STRING_FREQS[i]));
+        float target = STRING_FREQS[i] * ref_scale;
+        float diff = fabsf(1200.0f * log2f(freq / target));
         if (diff < min_abs_cents) {
             min_abs_cents = diff;
             best_idx = i;
@@ -263,7 +276,11 @@ int main(void)
   MX_USART2_UART_Init();
   MX_TIM2_Init();
   MX_ADC1_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+  // Start TIM3 hardware quadrature encoder for KY-040 (PA6/PA7)
+  HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
+
   // Start ADC1 circular DMA first, then start TIM2 (8 kHz trigger)
   HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, AUDIO_BUF_SIZE);
   HAL_TIM_Base_Start(&htim2);
@@ -291,12 +308,16 @@ int main(void)
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
   /* definition and creation of AudioTask */
-  osThreadDef(AudioTask, StartAudioTask, osPriorityIdle, 0, 512);
+  osThreadDef(AudioTask, StartAudioTask, osPriorityHigh, 0, 512);
   AudioTaskHandle = osThreadCreate(osThread(AudioTask), NULL);
 
   /* definition and creation of UartTask */
-  osThreadDef(UartTask, StartUartTask, osPriorityIdle, 0, 256);
+  osThreadDef(UartTask, StartUartTask, osPriorityNormal, 0, 256);
   UartTaskHandle = osThreadCreate(osThread(UartTask), NULL);
+
+  /* definition and creation of InputTask */
+  osThreadDef(InputTask, StartInputTask, osPriorityNormal, 0, 256);
+  InputTaskHandle = osThreadCreate(osThread(InputTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -462,6 +483,55 @@ static void MX_TIM2_Init(void)
 }
 
 /**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_Encoder_InitTypeDef sConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 0;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 65535;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
+  sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
+  sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
+  sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
+  sConfig.IC1Filter = 15;
+  sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
+  sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
+  sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
+  sConfig.IC2Filter = 15;
+  if (HAL_TIM_Encoder_Init(&htim3, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -585,7 +655,7 @@ void StartDefaultTask(void const * argument)
 void StartAudioTask(void const * argument)
 {
   /* USER CODE BEGIN StartAudioTask */
-  /* Run pitch DSP on each 512-sample (64 ms) DMA half-buffer & classify nearest string */
+  /* Run pitch DSP on each 512-sample (64 ms) DMA half-buffer & match string (Auto or Manual) */
   for(;;)
   {
     uint8_t flag = dma_half_flag;
@@ -598,8 +668,17 @@ void StartAudioTask(void const * argument)
       measured_p2p = p2p;
 
       if (freq > 50.0f) {
-        int8_t idx = Find_Nearest_String(freq);
-        float cents = 1200.0f * log2f(freq / STRING_FREQS[idx]);
+        // Scale 440 Hz reference table by current KY-040 A4 setting (415..450 Hz)
+        float ref_scale = (float)a4_ref_hz / 440.0f;
+
+        // Use Auto-detect by default, or lock to manual_string when overridden by NETPIE
+        uint8_t auto_mode = auto_string_mode;
+        uint8_t man_idx = manual_string;
+        if (man_idx >= NUM_STRINGS) man_idx = 0;
+
+        int8_t idx = auto_mode ? Find_Nearest_String(freq, ref_scale) : (int8_t)man_idx;
+        float target = STRING_FREQS[idx] * ref_scale;
+        float cents = 1200.0f * log2f(freq / target);
 
         // Clamp display cents to standard tuner needle range (-50 .. +50)
         if (cents > 50.0f)  cents = 50.0f;
@@ -607,13 +686,13 @@ void StartAudioTask(void const * argument)
 
         measured_freq   = freq;
         measured_cents  = cents;
-        nearest_string  = idx;
+        target_string   = idx;
         is_signal_valid = 1;
       } else {
         is_signal_valid = 0;
         measured_freq   = 0.0f;
         measured_cents  = 0.0f;
-        nearest_string  = -1;
+        target_string   = -1;
       }
     }
     osDelay(5);
@@ -631,15 +710,20 @@ void StartAudioTask(void const * argument)
 void StartUartTask(void const * argument)
 {
   /* USER CODE BEGIN StartUartTask */
-  /* Print Step 1b pitch telemetry over USART2 DMA at 4 Hz (scaled int math for newlib-nano) */
+  /* Print Step 2 pitch + KY-040 reference telemetry over USART2 DMA at 4 Hz */
   for(;;)
   {
     if (huart2.gState == HAL_UART_STATE_READY) {
-      uint16_t p2p   = measured_p2p;
-      uint8_t  valid = is_signal_valid;
-      float    freq  = measured_freq;
-      float    cents = measured_cents;
-      int8_t   idx   = nearest_string;
+      uint16_t p2p      = measured_p2p;
+      uint8_t  valid    = is_signal_valid;
+      float    freq     = measured_freq;
+      float    cents    = measured_cents;
+      int8_t   idx      = target_string;
+      uint16_t enc_cnt  = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+      uint16_t a4_hz    = a4_ref_hz;
+      uint8_t  auto_mod = auto_string_mode;
+      uint8_t  man_idx  = manual_string;
+      if (man_idx >= NUM_STRINGS) man_idx = 0;
 
       const char* note_str = (valid && idx >= 0 && idx < NUM_STRINGS) ? STRING_NAMES[idx] : "--";
       const char* zone_str = "SILENT";
@@ -660,13 +744,18 @@ void StartUartTask(void const * argument)
       int abs_cents   = abs(cents_x10);
 
       int len = snprintf(uart_tx_buf, sizeof(uart_tx_buf),
-                         "KY037_PITCH: P2P=%u,VALID=%u,FREQ=%d.%02d,NEAR=%s,CENTS=%s%d.%d,ZONE=%s\r\n",
+                         "KY037_PITCH: P2P=%u,VALID=%u,FREQ=%d.%02d,NEAR=%s,CENTS=%s%d.%d,ZONE=%s\r\n"
+                         "KY040_ENC: CNT=%u,A4=%u,AUTO=%u,MAN=%s\r\n",
                          (unsigned int)p2p,
                          (unsigned int)valid,
                          freq_x100 / 100, freq_x100 % 100,
                          note_str,
                          sgn, abs_cents / 10, abs_cents % 10,
-                         zone_str);
+                         zone_str,
+                         (unsigned int)enc_cnt,
+                         (unsigned int)a4_hz,
+                         (unsigned int)auto_mod,
+                         STRING_NAMES[man_idx]);
 
       if (len > 0) {
         uint16_t tx_len = (len < (int)sizeof(uart_tx_buf))
@@ -678,6 +767,39 @@ void StartUartTask(void const * argument)
     osDelay(250);
   }
   /* USER CODE END StartUartTask */
+}
+
+/* USER CODE BEGIN Header_StartInputTask */
+/**
+* @brief Function implementing the InputTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartInputTask */
+void StartInputTask(void const * argument)
+{
+  /* USER CODE BEGIN StartInputTask */
+  /* Poll TIM3 quadrature counter every 20 ms to adjust A4 reference (415..450 Hz) */
+  uint16_t last_cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+
+  for(;;)
+  {
+    uint16_t curr_cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+    int16_t diff = (int16_t)(curr_cnt - last_cnt); // Signed delta handles 16-bit wraparound cleanly
+
+    // 1 physical click (detent) on KY-040 = 4 counts in TIM_ENCODERMODE_TI12
+    if (diff >= 4 || diff <= -4) {
+      int steps = diff / 4;
+      last_cnt += (uint16_t)(steps * 4);
+
+      int next_a4 = (int)a4_ref_hz + steps;
+      if (next_a4 < A4_MIN_HZ) next_a4 = A4_MIN_HZ; // Stop at lower limit (415 Hz)
+      if (next_a4 > A4_MAX_HZ) next_a4 = A4_MAX_HZ; // Stop at upper limit (450 Hz)
+      a4_ref_hz = (uint16_t)next_a4;
+    }
+    osDelay(20);
+  }
+  /* USER CODE END StartInputTask */
 }
 
 /**
