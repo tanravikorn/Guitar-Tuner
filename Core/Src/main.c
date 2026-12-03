@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body - Smart Guitar Tuner (Step 1a: KY-037 Raw ADC)
+  * @brief          : Main program body - Smart Guitar Tuner (Step 1b: KY-037 Pitch DSP)
   ******************************************************************************
   * @attention
   *
@@ -23,6 +23,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,8 +34,12 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define AUDIO_BUF_SIZE   1024   // Circular DMA buffer: 2 halves x 512 samples
-#define HALF_BUF_SIZE    512    // 512 samples @ 8 kHz = 64 ms per block
+#define SAMPLE_RATE      8000.0f // TIM2 triggers ADC1 at 8 kHz
+#define AUDIO_BUF_SIZE   1024    // Circular DMA buffer: 2 halves x 512 samples
+#define HALF_BUF_SIZE    512     // 512 samples @ 8 kHz = 64 ms per block
+#define NOISE_THRESHOLD  160     // Calibrated in Step 1a (quiet P2P=48..110, pluck=268..997)
+#define IN_TUNE_CENTS    5.0f    // Valid/In-tune deadband: -5.0 .. +5.0 cents
+#define NUM_STRINGS      6
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -54,16 +60,20 @@ osThreadId defaultTaskHandle;
 osThreadId AudioTaskHandle;
 osThreadId UartTaskHandle;
 /* USER CODE BEGIN PV */
+// Standard Guitar Reference (String 6 -> String 1) for Step 1b auto-detect
+const char* STRING_NAMES[NUM_STRINGS]  = {"E2", "A2", "D3", "G3", "B3", "E4"};
+const float STRING_FREQS[NUM_STRINGS]  = {82.41f, 110.00f, 146.83f, 196.00f, 246.94f, 329.63f};
+
 // Ping-pong buffer filled continuously by ADC1 (PA0) via DMA2_Stream0
 uint16_t adc_buf[AUDIO_BUF_SIZE];
-volatile uint8_t dma_half_flag = 0; // 1 = first half ready, 2 = second half ready
+volatile uint8_t dma_half_flag = 0; // 0 = idle, 1 = first half ready, 2 = second half ready
 
-// Latest raw KY-037 metrics for Tera Term debugging
-volatile uint16_t raw_min = 0;
-volatile uint16_t raw_max = 0;
-volatile uint16_t raw_avg = 0;
-volatile uint16_t raw_p2p = 0;
-volatile uint32_t dma_block_cnt = 0; // Counts 64 ms DMA blocks (verifies TIM2+ADC+DMA)
+// Latest pitch detection state updated by AudioTask, printed by UartTask
+volatile uint16_t measured_p2p   = 0;
+volatile float    measured_freq  = 0.0f;
+volatile float    measured_cents = 0.0f;
+volatile int8_t   nearest_string = -1; // 0..5 = E2..E4, -1 = silent/invalid
+volatile uint8_t  is_signal_valid = 0; // 1 = periodic guitar note detected
 
 char uart_tx_buf[128];
 /* USER CODE END PV */
@@ -80,11 +90,125 @@ void StartAudioTask(void const * argument);
 void StartUartTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
-
+float Calculate_Frequency(const uint16_t *samples, uint16_t len, uint16_t *p2p_out);
+int8_t Find_Nearest_String(float freq);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/**
+  * @brief  Estimate fundamental frequency using Normalized Autocorrelation + Parabolic Interpolation.
+  *         Returns 0.0f if signal is below NOISE_THRESHOLD or not clearly periodic.
+  */
+float Calculate_Frequency(const uint16_t *samples, uint16_t len, uint16_t *p2p_out) {
+    // 1. Measure amplitude (P2P) and DC offset (~2097 on KY-037)
+    uint32_t sum = 0;
+    uint16_t min_val = 4095;
+    uint16_t max_val = 0;
+    for (uint16_t i = 0; i < len; i++) {
+        uint16_t s = samples[i];
+        sum += s;
+        if (s < min_val) min_val = s;
+        if (s > max_val) max_val = s;
+    }
+
+    uint16_t p2p = (max_val >= min_val) ? (max_val - min_val) : 0;
+    if (p2p_out != NULL) {
+        *p2p_out = p2p;
+    }
+
+    // Gate out quiet background noise before doing heavy math
+    if (p2p < NOISE_THRESHOLD) {
+        return 0.0f;
+    }
+
+    // 2. Remove DC offset so waveform oscillates around 0 (kept static off task stack)
+    float mean = (float)sum / (float)len;
+    static float centered[HALF_BUF_SIZE];
+    for (uint16_t i = 0; i < len; i++) {
+        centered[i] = (float)samples[i] - mean;
+    }
+
+    // 3. Normalized autocorrelation across guitar fundamental lags (65 Hz .. 400 Hz)
+    //    Compute 1 extra lag on each side (min_lag-1 .. max_lag+1) for parabolic interpolation
+    int min_lag = (int)(SAMPLE_RATE / 400.0f); // 20 samples
+    int max_lag = (int)(SAMPLE_RATE / 65.0f);  // 123 samples
+    if (min_lag < 2) min_lag = 2;
+    if (max_lag + 1 >= (int)len / 2) max_lag = (int)len / 2 - 2;
+
+    int win_len = (int)len - (max_lag + 1);    // Fixed comparison window (387 samples)
+    static float corr_buf[140];                // Stores norm_corr[lag] for peak & parabolic fit
+    float global_max = 0.0f;
+
+    for (int lag = min_lag - 1; lag <= max_lag + 1; lag++) {
+        float cross = 0.0f;
+        float e1 = 0.0f;
+        float e2 = 0.0f;
+        for (int i = 0; i < win_len; i++) {
+            float a = centered[i];
+            float b = centered[i + lag];
+            cross += a * b;
+            e1 += a * a;
+            e2 += b * b;
+        }
+        float norm = (e1 > 0.0f && e2 > 0.0f) ? (cross / sqrtf(e1 * e2)) : 0.0f;
+        corr_buf[lag] = norm;
+        if (lag >= min_lag && lag <= max_lag && norm > global_max) {
+            global_max = norm;
+        }
+    }
+
+    // Reject non-periodic sounds (claps, desk knocks, talking)
+    if (global_max < 0.60f) {
+        return 0.0f;
+    }
+
+    // 4. Pick first local peak >= 85% of global_max (avoids both 2x harmonic and sub-harmonic locks)
+    float peak_thresh = global_max * 0.85f;
+    int best_lag = 0;
+    for (int lag = min_lag; lag <= max_lag; lag++) {
+        float c = corr_buf[lag];
+        if (c >= peak_thresh && c >= corr_buf[lag - 1] && c > corr_buf[lag + 1]) {
+            best_lag = lag;
+            break;
+        }
+    }
+    if (best_lag == 0) {
+        return 0.0f;
+    }
+
+    // 5. Parabolic interpolation around (best_lag-1, best_lag, best_lag+1) for sub-sample accuracy
+    float y1 = corr_buf[best_lag - 1];
+    float y2 = corr_buf[best_lag];
+    float y3 = corr_buf[best_lag + 1];
+    float denom = 2.0f * (y1 - 2.0f * y2 + y3);
+    float delta = 0.0f;
+    if (fabsf(denom) > 1e-6f) {
+        delta = (y1 - y3) / denom;
+        if (delta > 0.5f)  delta = 0.5f;
+        if (delta < -0.5f) delta = -0.5f;
+    }
+
+    float refined_lag = (float)best_lag + delta;
+    return SAMPLE_RATE / refined_lag;
+}
+
+/**
+  * @brief  Find index (0..5) of the guitar string closest to measured freq in cents
+  */
+int8_t Find_Nearest_String(float freq) {
+    int8_t best_idx = 0;
+    float min_abs_cents = 1e9f;
+    for (int8_t i = 0; i < NUM_STRINGS; i++) {
+        float diff = fabsf(1200.0f * log2f(freq / STRING_FREQS[i]));
+        if (diff < min_abs_cents) {
+            min_abs_cents = diff;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
 
 /**
   * @brief  DMA half-transfer callback: first 512 samples (adc_buf[0..511]) ready
@@ -461,7 +585,7 @@ void StartDefaultTask(void const * argument)
 void StartAudioTask(void const * argument)
 {
   /* USER CODE BEGIN StartAudioTask */
-  /* Compute raw MIN/MAX/AVG/P2P on each 512-sample (64 ms) DMA half-buffer */
+  /* Run pitch DSP on each 512-sample (64 ms) DMA half-buffer & classify nearest string */
   for(;;)
   {
     uint8_t flag = dma_half_flag;
@@ -469,22 +593,28 @@ void StartAudioTask(void const * argument)
       dma_half_flag = 0;
       uint16_t *buf = (flag == 1) ? &adc_buf[0] : &adc_buf[HALF_BUF_SIZE];
 
-      uint16_t min_val = 4095;
-      uint16_t max_val = 0;
-      uint32_t sum = 0;
+      uint16_t p2p = 0;
+      float freq = Calculate_Frequency(buf, HALF_BUF_SIZE, &p2p);
+      measured_p2p = p2p;
 
-      for (uint16_t i = 0; i < HALF_BUF_SIZE; i++) {
-        uint16_t s = buf[i];
-        if (s < min_val) min_val = s;
-        if (s > max_val) max_val = s;
-        sum += s;
+      if (freq > 50.0f) {
+        int8_t idx = Find_Nearest_String(freq);
+        float cents = 1200.0f * log2f(freq / STRING_FREQS[idx]);
+
+        // Clamp display cents to standard tuner needle range (-50 .. +50)
+        if (cents > 50.0f)  cents = 50.0f;
+        if (cents < -50.0f) cents = -50.0f;
+
+        measured_freq   = freq;
+        measured_cents  = cents;
+        nearest_string  = idx;
+        is_signal_valid = 1;
+      } else {
+        is_signal_valid = 0;
+        measured_freq   = 0.0f;
+        measured_cents  = 0.0f;
+        nearest_string  = -1;
       }
-
-      raw_min = min_val;
-      raw_max = max_val;
-      raw_avg = (uint16_t)(sum / HALF_BUF_SIZE);
-      raw_p2p = (max_val >= min_val) ? (max_val - min_val) : 0;
-      dma_block_cnt++;
     }
     osDelay(5);
   }
@@ -501,23 +631,42 @@ void StartAudioTask(void const * argument)
 void StartUartTask(void const * argument)
 {
   /* USER CODE BEGIN StartUartTask */
-  /* Print KY-037 raw ADC stats over USART2 DMA at 4 Hz (250 ms) */
+  /* Print Step 1b pitch telemetry over USART2 DMA at 4 Hz (scaled int math for newlib-nano) */
   for(;;)
   {
     if (huart2.gState == HAL_UART_STATE_READY) {
-      uint16_t min_v = raw_min;
-      uint16_t max_v = raw_max;
-      uint16_t avg_v = raw_avg;
-      uint16_t p2p_v = raw_p2p;
-      uint32_t cnt   = dma_block_cnt;
+      uint16_t p2p   = measured_p2p;
+      uint8_t  valid = is_signal_valid;
+      float    freq  = measured_freq;
+      float    cents = measured_cents;
+      int8_t   idx   = nearest_string;
+
+      const char* note_str = (valid && idx >= 0 && idx < NUM_STRINGS) ? STRING_NAMES[idx] : "--";
+      const char* zone_str = "SILENT";
+      if (valid) {
+        if (fabsf(cents) <= IN_TUNE_CENTS) {
+          zone_str = "IN_TUNE";
+        } else if (cents < 0.0f) {
+          zone_str = "FLAT";
+        } else {
+          zone_str = "SHARP";
+        }
+      }
+
+      // Scale floats to integers (x100 for Hz, x10 for cents) so snprintf works without float printf
+      int freq_x100   = (int)roundf(freq * 100.0f);
+      int cents_x10   = (int)roundf(cents * 10.0f);
+      const char* sgn = (cents_x10 < 0) ? "-" : "";
+      int abs_cents   = abs(cents_x10);
 
       int len = snprintf(uart_tx_buf, sizeof(uart_tx_buf),
-                         "KY037_RAW: MIN=%u,MAX=%u,AVG=%u,P2P=%u,CNT=%lu\r\n",
-                         (unsigned int)min_v,
-                         (unsigned int)max_v,
-                         (unsigned int)avg_v,
-                         (unsigned int)p2p_v,
-                         (unsigned long)cnt);
+                         "KY037_PITCH: P2P=%u,VALID=%u,FREQ=%d.%02d,NEAR=%s,CENTS=%s%d.%d,ZONE=%s\r\n",
+                         (unsigned int)p2p,
+                         (unsigned int)valid,
+                         freq_x100 / 100, freq_x100 % 100,
+                         note_str,
+                         sgn, abs_cents / 10, abs_cents % 10,
+                         zone_str);
 
       if (len > 0) {
         uint16_t tx_len = (len < (int)sizeof(uart_tx_buf))
