@@ -45,6 +45,7 @@ The STM32 handles real-time audio sampling, pitch DSP, user reference calibratio
 | **KY-009 RGB LED** *(Common Cathode)* | `R` / `G` / `B` | **`1 kΩ` each** | `PA8` (`D7`) / `PA9` (`D8`) / `PA10` (`D2`) | `TIM1` PWM `CH1` / `CH2` / `CH3` |
 | | `-` | — | `GND` | Ground |
 | **ST-Link VCP (Debug UART)** | USB | — | `PA2` (`TX`) / `PA3` (`RX`) | `USART2` (`DMA1_Stream6`) |
+| **ESP32-S3 UART Bridge** | `GPIO18` (`RXD2`) / `GPIO17` (`TXD2`) | — | `PC6` (`CN10-4`) / `PC7` (`D9`) | `USART6` (`115200` 8N1 IT) |
 
 > **Notes:**
 > - **KY-037 Calibration:** Adjust the blue potentiometer until the resting ADC average (`AVG`) sits near mid-rail (`~2097`) so guitar plucks swing symmetrically without clipping.
@@ -57,3 +58,23 @@ The STM32 handles real-time audio sampling, pitch DSP, user reference calibratio
 3. Connect the `NUCLEO-F411RE` via USB and Flash/Run (`Run` → `Debug` or `Run`).
 4. On reset, `KY-009` blinks **Red → Green (+ `LD2`) → Blue → Off** (`300 ms` each) as a startup self-test.
 5. Open a serial monitor (e.g., **Tera Term**) on the ST-Link Virtual COM Port at **`115200` baud, `8N1`** to inspect live tuning output.
+
+---
+
+## ESP32-S3 UART Bridge Interface (`USART6` — `115200` 8N1, 3.3V Logic)
+
+> Connect **3 wires only** (do **not** short `3V3`/`5V` pins when both boards are USB-powered):
+> - **STM32 `PC6` (`USART6_TX`, Morpho `CN10 Pin 4`)** ➔ **ESP32-S3 `GPIO18` (`RXD2`)**
+> - **STM32 `PC7` (`USART6_RX`, Arduino `D9` / Morpho `CN10 Pin 19`)** ⬅ **ESP32-S3 `GPIO17` (`TXD2`)**
+> - **STM32 `GND`** ↔ **ESP32-S3 `GND`**
+
+- **STM32 → ESP32-S3 Telemetry (`4 Hz` every `250 ms`):**
+  ```text
+  KY037_PITCH: P2P=480,VALID=1,FREQ=110.05,NEAR=A2,CENTS=0.8,ZONE=IN_TUNE
+  KY040_ENC: CNT=0,A4=440,AUTO=1,MAN=E2,RGB=GREEN
+  ```
+- **ESP32-S3 → STM32 Commands (line-terminated with `\n`):**
+  - `MODE:AUTO` — Return to automatic string detection (`AUTO=1`)
+  - `MODE:MAN` — Switch to manual string mode using the last selected string (`AUTO=0`)
+  - `STR:0` .. `STR:5` (or `STR:E2` .. `STR:E4`) — Select target string (`0=E2`, `1=A2`, `2=D3`, `3=G3`, `4=B3`, `5=E4`) and automatically enter manual mode (`AUTO=0`)
+  - *Note:* `A4` reference calibration (`415–450 Hz`) is adjusted locally via the `KY-040` rotary encoder; `A4:` commands over UART are ignored.

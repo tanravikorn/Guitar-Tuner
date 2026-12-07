@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body - Smart Guitar Tuner (Step 3: KY-009 RGB LED)
+  * @brief          : Main program body - Smart Guitar Tuner (Phase 2: USART6 ESP32 Bridge)
   ******************************************************************************
   * @attention
   *
@@ -24,6 +24,8 @@
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
 #include <math.h>
 /* USER CODE END Includes */
 
@@ -43,6 +45,8 @@
 #define A4_MIN_HZ        415     // Lowest A4 reference pitch (Baroque)
 #define A4_MAX_HZ        450     // Highest A4 reference pitch
 #define A4_DEFAULT_HZ    440     // Standard ISO 16 concert pitch
+#define ESP_RX_BUF_SIZE  64      // Max line length for ESP32-S3 UART6 RX commands
+#define ESP_CMD_Q_LEN    4       // Lock-free SPSC queue depth for burst NETPIE commands
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -59,6 +63,7 @@ TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
 
 UART_HandleTypeDef huart2;
+UART_HandleTypeDef huart6;
 DMA_HandleTypeDef hdma_usart2_tx;
 
 osThreadId defaultTaskHandle;
@@ -86,7 +91,22 @@ volatile float    measured_cents  = 0.0f;
 volatile int8_t   target_string   = -1; // 0..5 = E2..E4, -1 = silent/invalid
 volatile uint8_t  is_signal_valid = 0;  // 1 = periodic guitar note detected
 
-char uart_tx_buf[160];
+// Dedicated async TX buffers for USART2 (ST-Link DMA) & USART6 (ESP32-S3 IT)
+char uart_tx_buf[240];
+char esp_tx_buf[160];
+
+// USART6 RX interrupt line accumulator -> SPSC command queue for InputTask
+volatile uint8_t  esp_rx_byte = 0;
+char              esp_rx_isr_buf[ESP_RX_BUF_SIZE];
+volatile uint16_t esp_rx_isr_len = 0;
+volatile uint8_t  esp_rx_overflow = 0;
+char              esp_cmd_queue[ESP_CMD_Q_LEN][ESP_RX_BUF_SIZE];
+volatile uint8_t  esp_q_head = 0;
+volatile uint8_t  esp_q_tail = 0;
+
+// Latest parsed command notice printed once on USART2 (Tera Term)
+char              rx_log_msg[64];
+volatile uint8_t  rx_log_pending = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -98,6 +118,7 @@ static void MX_TIM2_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_TIM1_Init(void);
+static void MX_USART6_UART_Init(void);
 void StartDefaultTask(void const * argument);
 void StartAudioTask(void const * argument);
 void StartUartTask(void const * argument);
@@ -107,6 +128,7 @@ void StartInputTask(void const * argument);
 void Set_RGB_Color(uint8_t r, uint8_t g, uint8_t b);
 float Calculate_Frequency(const uint16_t *samples, uint16_t len, uint16_t *p2p_out);
 int8_t Find_Nearest_String(float freq, float ref_scale);
+void Process_Esp_Command(const char *raw_cmd);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -256,6 +278,74 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc) {
     }
 }
 
+/**
+  * @brief  Parse a line-terminated NETPIE command forwarded by ESP32-S3 over USART6.
+  *         Supported: MODE:AUTO, MODE:MAN, STR:0..5 (or STR:E2..E4; auto-switches to Manual).
+  *         A4 reference changes stay exclusively on the local KY-040 rotary encoder.
+  */
+void Process_Esp_Command(const char *raw_cmd) {
+    if (raw_cmd == NULL) return;
+
+    char cmd[ESP_RX_BUF_SIZE];
+    size_t out_len = 0;
+    const char *p = raw_cmd;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p != '\0' && out_len < sizeof(cmd) - 1U) {
+        cmd[out_len++] = (char)toupper((unsigned char)*p++);
+    }
+    while (out_len > 0 && (cmd[out_len - 1U] == ' ' || cmd[out_len - 1U] == '\t' ||
+                           cmd[out_len - 1U] == '\r' || cmd[out_len - 1U] == '\n')) {
+        out_len--;
+    }
+    cmd[out_len] = '\0';
+    if (out_len == 0) return;
+
+    char notice[sizeof(rx_log_msg)];
+    if (strcmp(cmd, "MODE:AUTO") == 0 || strcmp(cmd, "AUTO:1") == 0 || strcmp(cmd, "AUTO=1") == 0) {
+        auto_string_mode = 1;
+        snprintf(notice, sizeof(notice), "MODE:AUTO -> AUTO=1");
+    } else if (strcmp(cmd, "MODE:MAN") == 0 || strcmp(cmd, "AUTO:0") == 0 || strcmp(cmd, "AUTO=0") == 0) {
+        auto_string_mode = 0;
+        uint8_t cur = manual_string;
+        if (cur >= NUM_STRINGS) cur = 0;
+        snprintf(notice, sizeof(notice), "MODE:MAN -> AUTO=0,MAN=%s", STRING_NAMES[cur]);
+    } else if (strncmp(cmd, "STR:", 4) == 0 || strncmp(cmd, "STR=", 4) == 0) {
+        const char *arg = &cmd[4];
+        while (*arg == ' ' || *arg == '\t') arg++;
+
+        int matched = -1;
+        if (arg[0] >= '0' && arg[0] <= '9' && arg[1] == '\0') {
+            int idx = arg[0] - '0';
+            if (idx >= 0 && idx < NUM_STRINGS) matched = idx;
+        } else {
+            for (int i = 0; i < NUM_STRINGS; i++) {
+                if (strcmp(arg, STRING_NAMES[i]) == 0) {
+                    matched = i;
+                    break;
+                }
+            }
+        }
+
+        if (matched >= 0) {
+            manual_string    = (uint8_t)matched;
+            auto_string_mode = 0; // Automatically lock to selected string on NETPIE click
+            snprintf(notice, sizeof(notice), "%.24s -> AUTO=0,MAN=%s", cmd, STRING_NAMES[matched]);
+        } else {
+            snprintf(notice, sizeof(notice), "INVALID %.32s", cmd);
+        }
+    } else if (strncmp(cmd, "A4:", 3) == 0 || strncmp(cmd, "A4=", 3) == 0) {
+        // A4 reference adjustment is kept exclusively on local KY-040 rotary encoder
+        snprintf(notice, sizeof(notice), "IGNORED %.24s (KY-040 only)", cmd);
+    } else {
+        snprintf(notice, sizeof(notice), "UNKNOWN (%.32s)", cmd);
+    }
+
+    taskENTER_CRITICAL();
+    memcpy(rx_log_msg, notice, sizeof(rx_log_msg));
+    rx_log_pending = 1;
+    taskEXIT_CRITICAL();
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -293,6 +383,7 @@ int main(void)
   MX_ADC1_Init();
   MX_TIM3_Init();
   MX_TIM1_Init();
+  MX_USART6_UART_Init();
   /* USER CODE BEGIN 2 */
   // Start TIM1 CH1-CH3 PWM for KY-009 RGB LED & run 300 ms R -> G -> B startup check
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
@@ -309,6 +400,9 @@ int main(void)
   // Start ADC1 circular DMA first, then start TIM2 (8 kHz trigger)
   HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, AUDIO_BUF_SIZE);
   HAL_TIM_Base_Start(&htim2);
+
+  // Arm USART6 RX interrupt (PC7) for line-based commands from ESP32-S3
+  HAL_UART_Receive_IT(&huart6, (uint8_t*)&esp_rx_byte, 1);
   /* USER CODE END 2 */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -673,6 +767,39 @@ static void MX_USART2_UART_Init(void)
 }
 
 /**
+  * @brief USART6 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART6_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART6_Init 0 */
+
+  /* USER CODE END USART6_Init 0 */
+
+  /* USER CODE BEGIN USART6_Init 1 */
+
+  /* USER CODE END USART6_Init 1 */
+  huart6.Instance = USART6;
+  huart6.Init.BaudRate = 115200;
+  huart6.Init.WordLength = UART_WORDLENGTH_8B;
+  huart6.Init.StopBits = UART_STOPBITS_1;
+  huart6.Init.Parity = UART_PARITY_NONE;
+  huart6.Init.Mode = UART_MODE_TX_RX;
+  huart6.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart6.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart6) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART6_Init 2 */
+
+  /* USER CODE END USART6_Init 2 */
+
+}
+
+/**
   * Enable DMA controller clock
   */
 static void MX_DMA_Init(void)
@@ -732,7 +859,44 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART6) {
+    uint8_t ch = esp_rx_byte;
+    if (ch == '\n') {
+      if (!esp_rx_overflow && esp_rx_isr_len > 0) {
+        esp_rx_isr_buf[esp_rx_isr_len] = '\0';
+        uint8_t next_head = (uint8_t)((esp_q_head + 1U) % ESP_CMD_Q_LEN);
+        if (next_head != esp_q_tail) {
+          memcpy(esp_cmd_queue[esp_q_head], esp_rx_isr_buf, esp_rx_isr_len + 1U);
+          esp_q_head = next_head;
+        }
+      }
+      esp_rx_isr_len  = 0;
+      esp_rx_overflow = 0;
+    } else if (ch != '\r' && ch != '\0') {
+      if (!esp_rx_overflow) {
+        if (esp_rx_isr_len < (ESP_RX_BUF_SIZE - 1U)) {
+          esp_rx_isr_buf[esp_rx_isr_len++] = (char)ch;
+        } else {
+          // Discard rest of overlong line until '\n' so subsequent commands stay aligned
+          esp_rx_overflow = 1;
+          esp_rx_isr_len  = 0;
+        }
+      }
+    }
+    HAL_UART_Receive_IT(&huart6, (uint8_t*)&esp_rx_byte, 1);
+  }
+}
 
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART6) {
+    esp_rx_isr_len  = 0;
+    esp_rx_overflow = 0;
+    HAL_UART_Receive_IT(&huart6, (uint8_t*)&esp_rx_byte, 1);
+  }
+}
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -828,10 +992,12 @@ void StartAudioTask(void const * argument)
 void StartUartTask(void const * argument)
 {
   /* USER CODE BEGIN StartUartTask */
-  /* Print Step 3 pitch + KY-040 + RGB status telemetry over USART2 DMA at 4 Hz */
+  /* Stream tuning telemetry at 4 Hz to both USART6 (ESP32-S3 IT) and USART2 (ST-Link DMA) */
+  static char telem_snap[160];
+
   for(;;)
   {
-    if (huart2.gState == HAL_UART_STATE_READY) {
+    if (huart2.gState == HAL_UART_STATE_READY || huart6.gState == HAL_UART_STATE_READY) {
       uint16_t p2p      = measured_p2p;
       uint8_t  valid    = is_signal_valid;
       float    freq     = measured_freq;
@@ -865,29 +1031,62 @@ void StartUartTask(void const * argument)
       const char* sgn = (cents_x10 < 0) ? "-" : "";
       int abs_cents   = abs(cents_x10);
 
-      int len = snprintf(uart_tx_buf, sizeof(uart_tx_buf),
-                         "KY037_PITCH: P2P=%u,VALID=%u,FREQ=%d.%02d,NEAR=%s,CENTS=%s%d.%d,ZONE=%s\r\n"
-                         "KY040_ENC: CNT=%u,A4=%u,AUTO=%u,MAN=%s,RGB=%s\r\n",
-                         (unsigned int)p2p,
-                         (unsigned int)valid,
-                         freq_x100 / 100, freq_x100 % 100,
-                         note_str,
-                         sgn, abs_cents / 10, abs_cents % 10,
-                         zone_str,
-                         (unsigned int)enc_cnt,
-                         (unsigned int)a4_hz,
-                         (unsigned int)auto_mod,
-                         STRING_NAMES[man_idx],
-                         rgb_str);
+      int tlen = snprintf(telem_snap, sizeof(telem_snap),
+                          "KY037_PITCH: P2P=%u,VALID=%u,FREQ=%d.%02d,NEAR=%s,CENTS=%s%d.%d,ZONE=%s\r\n"
+                          "KY040_ENC: CNT=%u,A4=%u,AUTO=%u,MAN=%s,RGB=%s\r\n",
+                          (unsigned int)p2p,
+                          (unsigned int)valid,
+                          freq_x100 / 100, freq_x100 % 100,
+                          note_str,
+                          sgn, abs_cents / 10, abs_cents % 10,
+                          zone_str,
+                          (unsigned int)enc_cnt,
+                          (unsigned int)a4_hz,
+                          (unsigned int)auto_mod,
+                          STRING_NAMES[man_idx],
+                          rgb_str);
 
-      if (len > 0) {
-        uint16_t tx_len = (len < (int)sizeof(uart_tx_buf))
-                          ? (uint16_t)len
-                          : (uint16_t)(sizeof(uart_tx_buf) - 1U);
-        HAL_UART_Transmit_DMA(&huart2, (uint8_t*)uart_tx_buf, tx_len);
+      if (tlen > 0) {
+        uint16_t telem_len = (tlen < (int)sizeof(telem_snap))
+                             ? (uint16_t)tlen
+                             : (uint16_t)(sizeof(telem_snap) - 1U);
+
+        // 1. Send clean 2-line telemetry to ESP32-S3 via USART6 (PC6 TX)
+        if (huart6.gState == HAL_UART_STATE_READY) {
+          memcpy(esp_tx_buf, telem_snap, telem_len);
+          HAL_UART_Transmit_IT(&huart6, (uint8_t*)esp_tx_buf, telem_len);
+        }
+
+        // 2. Send debug output (+ any latest RX command notice) to Tera Term via USART2 DMA
+        if (huart2.gState == HAL_UART_STATE_READY) {
+          char rx_copy[sizeof(rx_log_msg)];
+          uint8_t has_rx_log = 0;
+
+          taskENTER_CRITICAL();
+          if (rx_log_pending) {
+            memcpy(rx_copy, rx_log_msg, sizeof(rx_copy));
+            rx_log_pending = 0;
+            has_rx_log     = 1;
+          }
+          taskEXIT_CRITICAL();
+
+          int ulen;
+          if (has_rx_log) {
+            ulen = snprintf(uart_tx_buf, sizeof(uart_tx_buf), "[ESP_RX] %.60s\r\n%s", rx_copy, telem_snap);
+          } else {
+            ulen = snprintf(uart_tx_buf, sizeof(uart_tx_buf), "%s", telem_snap);
+          }
+
+          if (ulen > 0) {
+            uint16_t tx_len = (ulen < (int)sizeof(uart_tx_buf))
+                              ? (uint16_t)ulen
+                              : (uint16_t)(sizeof(uart_tx_buf) - 1U);
+            HAL_UART_Transmit_DMA(&huart2, (uint8_t*)uart_tx_buf, tx_len);
+          }
+        }
       }
     }
-    osDelay(250);
+    osDelay(100);
   }
   /* USER CODE END StartUartTask */
 }
@@ -902,11 +1101,19 @@ void StartUartTask(void const * argument)
 void StartInputTask(void const * argument)
 {
   /* USER CODE BEGIN StartInputTask */
-  /* Poll TIM3 quadrature counter every 20 ms to adjust A4 reference (415..450 Hz) */
+  /* Handle queued ESP32 commands & poll TIM3 encoder every 20 ms for A4 (415..450 Hz) */
   uint16_t last_cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
 
   for(;;)
   {
+    // Drain any NETPIE commands forwarded over USART6 RX
+    while (esp_q_tail != esp_q_head) {
+      char cmd_local[ESP_RX_BUF_SIZE];
+      memcpy(cmd_local, esp_cmd_queue[esp_q_tail], sizeof(cmd_local));
+      esp_q_tail = (uint8_t)((esp_q_tail + 1U) % ESP_CMD_Q_LEN);
+      Process_Esp_Command(cmd_local);
+    }
+
     uint16_t curr_cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
     int16_t diff = (int16_t)(curr_cnt - last_cnt); // Signed delta handles 16-bit wraparound cleanly
 
